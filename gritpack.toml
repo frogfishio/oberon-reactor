@@ -1,0 +1,7 @@
+[package]
+name = "@oberon/reactor"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Bounded ready queue, stable timer heap and integer channels with injected time."
+files = ["src/**", "README.md"]

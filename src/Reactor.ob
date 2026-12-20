@@ -1,0 +1,205 @@
+MODULE Reactor;
+CONST
+  MaxCapacity* = 128;
+  Ok* = 0; Empty* = 1; Full* = 2; Invalid* = 3; Closed* = 4; Exhausted* = 5;
+  Fresh = 0; Running = 1; Draining = 2;
+  Max = 9223372036854775807;
+
+TYPE
+  Event = RECORD token, ticket, deadline: INTEGER END;
+  Loop* = RECORD
+    ready, timers: ARRAY MaxCapacity OF Event;
+    head, count, timed, capacity, clock, state: INTEGER;
+    preferTimer: BOOLEAN
+  END;
+
+(* Unique across independent loops on the single-threaded reference target.
+   Never reset on shutdown, wrap or issue a previously used ticket. *)
+VAR lastTicket: INTEGER;
+
+PROCEDURE Pending*(VAR loop: Loop): INTEGER;
+RETURN loop.count + loop.timed
+END Pending;
+
+PROCEDURE Open*(VAR loop: Loop; capacity: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (capacity <= 0) OR (capacity > MaxCapacity) OR
+     (loop.state = Running) OR (Pending(loop) # 0) THEN status := Invalid
+  ELSE
+    loop.head := 0; loop.capacity := capacity; loop.preferTimer := FALSE;
+    loop.clock := 0; loop.state := Running; status := Ok
+  END
+RETURN status
+END Open;
+
+PROCEDURE Before(a, b: Event): BOOLEAN;
+RETURN (a.deadline < b.deadline) OR ((a.deadline = b.deadline) & (a.ticket < b.ticket))
+END Before;
+
+PROCEDURE Raise(VAR loop: Loop; i: INTEGER; event: Event);
+VAR parent: INTEGER;
+BEGIN
+  WHILE (i > 0) & Before(event, loop.timers[(i-1) DIV 2]) DO
+    parent := (i-1) DIV 2;
+    loop.timers[i] := loop.timers[parent]; i := parent
+  END;
+  loop.timers[i] := event
+END Raise;
+
+PROCEDURE RemoveTimer(VAR loop: Loop; i: INTEGER);
+VAR last: Event; child: INTEGER;
+BEGIN
+  DEC(loop.timed);
+  IF i < loop.timed THEN
+    last := loop.timers[loop.timed];
+    IF (i > 0) & Before(last, loop.timers[(i-1) DIV 2]) THEN
+      Raise(loop, i, last)
+    ELSE
+      child := 2*i + 1;
+      WHILE child < loop.timed DO
+        IF (child+1 < loop.timed) & Before(loop.timers[child+1], loop.timers[child]) THEN
+          INC(child)
+        END;
+        IF Before(loop.timers[child], last) THEN
+          loop.timers[i] := loop.timers[child]; i := child; child := 2*i + 1
+        ELSE child := loop.timed END
+      END;
+      loop.timers[i] := last
+    END
+  END
+END RemoveTimer;
+
+PROCEDURE Admit(VAR loop: Loop; token, deadline: INTEGER; VAR ticket: INTEGER): INTEGER;
+VAR event: Event; status: INTEGER;
+BEGIN
+  IF loop.state = Fresh THEN status := Invalid
+  ELSIF loop.state # Running THEN status := Closed
+  ELSIF Pending(loop) = loop.capacity THEN status := Full
+  ELSIF lastTicket = Max THEN status := Exhausted
+  ELSE
+    INC(lastTicket); event.ticket := lastTicket; event.token := token; event.deadline := deadline;
+    IF deadline < 0 THEN
+      loop.ready[(loop.head + loop.count) MOD loop.capacity] := event;
+      INC(loop.count)
+    ELSE
+      Raise(loop, loop.timed, event); INC(loop.timed)
+    END;
+    ticket := event.ticket; status := Ok
+  END
+RETURN status
+END Admit;
+
+PROCEDURE PostTicket*(VAR loop: Loop; token: INTEGER; VAR ticket: INTEGER): INTEGER;
+RETURN Admit(loop, token, -1, ticket)
+END PostTicket;
+
+PROCEDURE Post*(VAR loop: Loop; token: INTEGER): INTEGER;
+VAR ticket: INTEGER;
+RETURN PostTicket(loop, token, ticket)
+END Post;
+
+PROCEDURE Schedule*(VAR loop: Loop; token, deadline: INTEGER; VAR ticket: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF deadline < 0 THEN status := Invalid
+  ELSE status := Admit(loop, token, deadline, ticket) END
+RETURN status
+END Schedule;
+
+PROCEDURE Cancel*(VAR loop: Loop; ticket: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  status := Invalid;
+  i := 0;
+  WHILE (i < loop.timed) & (loop.timers[i].ticket # ticket) DO INC(i) END;
+  IF i < loop.timed THEN
+    RemoveTimer(loop, i); status := Ok
+  ELSE
+    i := 0;
+    WHILE (i < loop.count) &
+          (loop.ready[(loop.head+i) MOD loop.capacity].ticket # ticket) DO INC(i) END;
+    IF i < loop.count THEN
+      DEC(loop.count);
+      WHILE i < loop.count DO
+        loop.ready[(loop.head+i) MOD loop.capacity] :=
+          loop.ready[(loop.head+i+1) MOD loop.capacity];
+        INC(i)
+      END;
+      status := Ok
+    END
+  END
+RETURN status
+END Cancel;
+
+PROCEDURE Advance*(VAR loop: Loop; now: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (loop.state = Fresh) OR (now < loop.clock) THEN status := Invalid
+  ELSIF (loop.state = Draining) & (Pending(loop) = 0) THEN status := Closed
+  ELSE loop.clock := now; status := Ok END
+RETURN status
+END Advance;
+
+PROCEDURE NextDeadline*(VAR loop: Loop): INTEGER;
+VAR deadline: INTEGER;
+BEGIN
+  IF loop.timed = 0 THEN deadline := -1 ELSE deadline := loop.timers[0].deadline END
+RETURN deadline
+END NextDeadline;
+
+PROCEDURE Next*(VAR loop: Loop; now: INTEGER; VAR token: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Advance(loop, now);
+  IF status = Ok THEN
+    IF (loop.timed > 0) & (loop.timers[0].deadline <= now) &
+       (loop.preferTimer OR (loop.count = 0)) THEN
+      token := loop.timers[0].token; RemoveTimer(loop, 0); loop.preferTimer := FALSE
+    ELSIF loop.count > 0 THEN
+      token := loop.ready[loop.head].token;
+      loop.head := (loop.head+1) MOD loop.capacity; DEC(loop.count);
+      loop.preferTimer := TRUE
+    ELSE status := Empty END
+  END
+RETURN status
+END Next;
+
+PROCEDURE Turn*(VAR loop: Loop; now, budget: INTEGER;
+                VAR tokens: ARRAY OF INTEGER; VAR delivered: INTEGER): INTEGER;
+VAR status, n, token: INTEGER;
+BEGIN
+  IF (budget <= 0) OR (budget > LEN(tokens)) THEN status := Invalid
+  ELSE
+    n := 0; status := Ok;
+    WHILE (n < budget) & (status = Ok) DO
+      status := Next(loop, now, token);
+      IF status = Ok THEN tokens[n] := token; INC(n) END
+    END;
+    IF n > 0 THEN status := Ok END;
+    IF status # Invalid THEN delivered := n END
+  END
+RETURN status
+END Turn;
+
+PROCEDURE Shutdown*(VAR loop: Loop): INTEGER;
+VAR i, kept, status: INTEGER; event: Event;
+BEGIN
+  IF loop.state = Fresh THEN status := Invalid
+  ELSIF loop.state = Draining THEN status := Closed
+  ELSE
+    loop.state := Draining;
+    (* Rebuild in the inspected prefix so no unread entry is overwritten. *)
+    kept := 0;
+    FOR i := 0 TO loop.timed-1 DO
+      event := loop.timers[i];
+      IF event.deadline <= loop.clock THEN
+        Raise(loop, kept, event); INC(kept)
+      END
+    END;
+    loop.timed := kept;
+    status := Ok
+  END
+RETURN status
+END Shutdown;
+END Reactor.

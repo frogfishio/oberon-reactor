@@ -1,0 +1,72 @@
+MODULE Reactor.Channels;
+IMPORT R := Reactor;
+
+TYPE Channel* = RECORD
+  data: ARRAY R.MaxCapacity OF INTEGER;
+  capacity, count, head: INTEGER;
+  sealed: BOOLEAN
+END;
+
+PROCEDURE Open*(VAR ch: Channel; capacity: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (capacity <= 0) OR (capacity > R.MaxCapacity) OR
+     ((ch.capacity > 0) & ~ch.sealed) OR (ch.count # 0) THEN status := R.Invalid
+  ELSE
+    ch.capacity := capacity; ch.head := 0; ch.sealed := FALSE; status := R.Ok
+  END
+RETURN status
+END Open;
+
+PROCEDURE Pending*(VAR ch: Channel): INTEGER;
+RETURN ch.count
+END Pending;
+
+PROCEDURE Send*(VAR ch: Channel; value: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ch.capacity = 0 THEN status := R.Invalid
+  ELSIF ch.sealed THEN status := R.Closed
+  ELSIF ch.count = ch.capacity THEN status := R.Full
+  ELSE
+    ch.data[(ch.head + ch.count) MOD ch.capacity] := value;
+    INC(ch.count); status := R.Ok
+  END
+RETURN status
+END Send;
+
+(* Commit the value only if its wakeup can also be queued. *)
+PROCEDURE SendAndPost*(VAR ch: Channel; value: INTEGER; VAR loop: R.Loop; wake: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ch.capacity = 0 THEN status := R.Invalid
+  ELSIF ch.sealed THEN status := R.Closed
+  ELSIF ch.count = ch.capacity THEN status := R.Full
+  ELSE
+    status := R.Post(loop, wake);
+    IF status = R.Ok THEN status := Send(ch, value) END
+  END
+RETURN status
+END SendAndPost;
+
+PROCEDURE Receive*(VAR ch: Channel; VAR value: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ch.capacity = 0 THEN status := R.Invalid
+  ELSIF ch.count > 0 THEN
+    value := ch.data[ch.head]; ch.head := (ch.head+1) MOD ch.capacity;
+    DEC(ch.count); status := R.Ok
+  ELSIF ch.sealed THEN status := R.Closed
+  ELSE status := R.Empty END
+RETURN status
+END Receive;
+
+PROCEDURE Seal*(VAR ch: Channel): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ch.capacity = 0 THEN status := R.Invalid
+  ELSIF ch.sealed THEN status := R.Closed
+  ELSE ch.sealed := TRUE; status := R.Ok END
+RETURN status
+END Seal;
+END Reactor.Channels.

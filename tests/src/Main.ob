@@ -1,0 +1,93 @@
+MODULE Main;
+IMPORT R := Reactor, C := Reactor.Channels;
+
+PROCEDURE Fair;
+VAR loop: R.Loop; i, n, ticket, token: INTEGER; out: ARRAY 4 OF INTEGER;
+BEGIN
+  ASSERT(R.Open(loop, 0) = R.Invalid);
+  ASSERT(R.Open(loop, R.MaxCapacity+1) = R.Invalid);
+  ASSERT(R.Open(loop, 8) = R.Ok);
+  FOR i := 0 TO 3 DO
+    ASSERT(R.Post(loop, 100+i) = R.Ok);
+    ASSERT(R.Schedule(loop, 200+i, 10000, ticket) = R.Ok)
+  END;
+  ticket := -1;
+  ASSERT(R.PostTicket(loop, 4, ticket) = R.Full); ASSERT(ticket = -1);
+  n := 92; out[3] := 33;
+  ASSERT(R.Turn(loop, 10001, 5, out, n) = R.Invalid);
+  ASSERT((n = 92) & (R.Pending(loop) = 8));
+  ASSERT(R.Turn(loop, 10000, 3, out, n) = R.Ok);
+  ASSERT((n = 3) & (out[0] = 100) & (out[1] = 200) & (out[2] = 101) & (out[3] = 33));
+  ASSERT(R.Turn(loop, 10000, 4, out, n) = R.Ok);
+  ASSERT((n = 4) & (out[0] = 201) & (out[1] = 102) & (out[2] = 202) & (out[3] = 103));
+  ASSERT(R.Turn(loop, 10000, 4, out, n) = R.Ok);
+  ASSERT((n = 1) & (out[0] = 203) & (out[1] = 102));
+  token := 42;
+  ASSERT(R.Next(loop, 9999, token) = R.Invalid);
+  ASSERT(R.Next(loop, 10000, token) = R.Empty);
+  ASSERT(token = 42);
+  FOR i := 1 TO 10000 DO
+    ASSERT(R.Post(loop, i) = R.Ok);
+    ASSERT(R.Schedule(loop, -i, 10000, ticket) = R.Ok);
+    ASSERT(R.Next(loop, 10000, token) = R.Ok); ASSERT(token = i);
+    ASSERT(R.Next(loop, 10000, token) = R.Ok); ASSERT(token = -i)
+  END
+END Fair;
+
+PROCEDURE Timers;
+VAR loop, other: R.Loop; tickets: ARRAY 128 OF INTEGER; i, j, t, token: INTEGER;
+BEGIN
+  ASSERT(R.Open(loop, 128) = R.Ok); ASSERT(R.Open(other, 1) = R.Ok);
+  ASSERT(R.PostTicket(other, 1, t) = R.Ok);
+  FOR i := 0 TO 127 DO
+    ASSERT(R.Schedule(loop, i, (37*i) MOD 19, tickets[i]) = R.Ok)
+  END;
+  ASSERT(R.Cancel(loop, t) = R.Invalid);
+  FOR i := 0 TO 127 BY 3 DO
+    ASSERT(R.Cancel(loop, tickets[i]) = R.Ok);
+    ASSERT(R.Cancel(loop, tickets[i]) = R.Invalid)
+  END;
+  ASSERT(R.Advance(loop, 10) = R.Ok);
+  ASSERT(R.Shutdown(loop) = R.Ok);
+  ASSERT(R.Post(loop, 99) = R.Closed);
+  ASSERT(R.Open(loop, 5) = R.Invalid);
+  FOR j := 0 TO 10 DO
+    FOR i := 0 TO 127 DO
+      IF ((37*i) MOD 19 = j) & (i MOD 3 # 0) THEN
+        ASSERT(R.NextDeadline(loop) = j);
+        ASSERT(R.Next(loop, 10, token) = R.Ok); ASSERT(token = i)
+      END
+    END
+  END;
+  ASSERT(R.Next(loop, 20, token) = R.Closed); ASSERT(R.Pending(loop) = 0);
+  ASSERT(R.NextDeadline(loop) = -1);
+  ASSERT(R.Open(loop, 3) = R.Ok);
+  ASSERT(R.Schedule(loop, 42, 9223372036854775807, t) = R.Ok);
+  ASSERT(R.Cancel(loop, tickets[1]) = R.Invalid);
+  ASSERT(R.Next(loop, 10, token) = R.Empty);
+  ASSERT(R.Next(loop, 9223372036854775807, token) = R.Ok); ASSERT(token = 42)
+END Timers;
+
+PROCEDURE Channels;
+VAR loop: R.Loop; ch: C.Channel; token, t: INTEGER;
+BEGIN
+  ASSERT(R.Open(loop, 2) = R.Ok); ASSERT(C.Open(ch, 2) = R.Ok);
+  ASSERT(R.PostTicket(loop, 11, t) = R.Ok);
+  ASSERT(R.Post(loop, 22) = R.Ok);
+  ASSERT(C.SendAndPost(ch, 33, loop, 44) = R.Full);
+  ASSERT(C.Pending(ch) = 0);
+  ASSERT(R.Cancel(loop, t) = R.Ok); ASSERT(R.Cancel(loop, t) = R.Invalid);
+  ASSERT(C.SendAndPost(ch, 33, loop, 44) = R.Ok);
+  ASSERT(C.Send(ch, 55) = R.Ok); ASSERT(C.Send(ch, 66) = R.Full);
+  ASSERT(R.Next(loop, 0, token) = R.Ok); ASSERT(token = 22);
+  ASSERT(R.Next(loop, 0, token) = R.Ok); ASSERT(token = 44);
+  ASSERT(C.Seal(ch) = R.Ok); ASSERT(C.Send(ch, 11) = R.Closed);
+  ASSERT(C.Receive(ch, token) = R.Ok); ASSERT(token = 33);
+  ASSERT(C.Receive(ch, token) = R.Ok); ASSERT(token = 55);
+  ASSERT(C.Receive(ch, token) = R.Closed); ASSERT(token = 55)
+END Channels;
+
+PROCEDURE main(): INTEGER;
+BEGIN Fair; Timers; Channels
+RETURN 0 END main;
+END Main.

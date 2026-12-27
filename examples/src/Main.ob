@@ -1,0 +1,34 @@
+(* A greeting now, one later, and one that is cancelled. *)
+MODULE Main;
+IMPORT Reactor, Con := IO.Console;
+
+(* Tokens are numbers that the program chooses. The loop gives each one back when its turn comes. *)
+CONST Hello = 1; Late = 2; Never = 3;
+
+VAR loop: Reactor.Loop;
+
+PROCEDURE main(): INTEGER;
+VAR now, token, ticket, status: INTEGER;
+BEGIN
+  ASSERT(Reactor.Open(loop, 16) = Reactor.Ok);
+  ASSERT(Reactor.Schedule(loop, Late, 5000, ticket) = Reactor.Ok);
+  ASSERT(Reactor.Schedule(loop, Never, 3000, ticket) = Reactor.Ok);
+  ASSERT(Reactor.Cancel(loop, ticket) = Reactor.Ok);
+  ASSERT(Reactor.Post(loop, Hello) = Reactor.Ok);
+  now := 0;
+  WHILE now >= 0 DO
+    IF Reactor.Next(loop, now, token) = Reactor.Ok THEN
+      CASE token OF
+        Hello: status := Con.PrintLine("hello")
+      | Late: status := Con.PrintLine("five microseconds later")
+      | Never: status := Con.PrintLine("this was cancelled")
+      END
+    ELSE
+      (* Nothing to do now. A real program would wait here; this one moves its clock. *)
+      now := Reactor.NextDeadline(loop)
+    END
+  END;
+  ASSERT(Reactor.Shutdown(loop) = Reactor.Ok)
+RETURN 0
+END main;
+END Main.

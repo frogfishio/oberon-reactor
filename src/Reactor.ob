@@ -1,0 +1,275 @@
+(*! This is the base of @oberon/async. Do you want tasks that wait for each other, with results? Take that one. This is only the queue below it:
+    numbers that come back at once or at a given time. *)
+(** An event loop for one thread: a queue of events that are ready, and timers. An event is a number of yours, the token. This module never
+    waits and has no clock: you give it the time, and it says what is due.
+
+    Open a loop, add events with Post and Schedule, and call Next again and again. When Next says Empty, wait until NextDeadline or until
+    something else happens. Times are numbers of your choice, such as Host.Monotonic(), 0 or more. It needs no heap.
+
+    Calls return Ok or another status from here, and change nothing unless it is Ok, except that Next and Turn move the time on. *)
+MODULE Reactor;
+CONST
+  (** The most events that a loop can hold. LIMITS.md says why. *)
+  MaxCapacity* = 65536;   (* LIMITS.md#most-events *)
+  (** Done. *)
+  Ok* = 0;
+  (** Nothing is due now. *)
+  Empty* = 1;
+  (** The loop holds as many as Open allowed. *)
+  Full* = 2;
+  (** An argument is out of range, the time went back, or it was never opened. From Cancel: no such event is waiting. *)
+  Invalid* = 3;
+  (** After Shutdown: the loop takes nothing more. From Next: and nothing is left in it. *)
+  Closed* = 4;
+  (** All tickets that an INTEGER can hold are used up. *)
+  Exhausted* = 5;
+  Fresh = 0; Running = 1; Draining = 2;
+  Max = 9223372036854775807;   (* LIMITS.md#last-number *)
+
+TYPE
+  (* The events have fixed places, numbered from 0. An event stays in its place until it comes back or is cancelled. A free place, a ready event and
+     a timer each belong to one of three collections:
+       free places   a row, linked with `next`. The place that is free for the longest time is used first.
+                     Places from `fresh` on were never used and are not in the row; they come before it.
+       ready events  a row, linked with `next` and `prev`, in the order of admission.
+       timers        a heap of places, `heap`. `prev` says where in the heap. *)
+  Event = RECORD token, ticket, deadline, next, prev: INTEGER END;
+  Row = RECORD first, last, count: INTEGER END;
+  (** An event loop. It is not ready before Open. Do not copy one that is open.
+      Declare it at module level, not in a procedure: it takes 3.1 MB of address space, but memory only for the capacity that you open it with. *)
+  Loop* = RECORD
+    events: ARRAY MaxCapacity OF Event; heap: ARRAY MaxCapacity OF INTEGER;
+    free, ready: Row;
+    fresh, timed, capacity, clock, state: INTEGER;
+    preferTimer: BOOLEAN
+  END;
+
+(* Tickets grow, over all loops, and none is ever given out twice. The remainder of a ticket by the capacity is the place of its event, so Cancel
+   need not search. Places are used in turn, so few tickets are left out for that. *)
+VAR lastTicket: INTEGER;
+
+(* ---- Rows and places ---- *)
+
+PROCEDURE Append(VAR loop: Loop; VAR row: Row; place: INTEGER);
+BEGIN
+  loop.events[place].next := -1; loop.events[place].prev := row.last;
+  IF row.count = 0 THEN row.first := place ELSE loop.events[row.last].next := place END;
+  row.last := place; INC(row.count)
+END Append;
+
+PROCEDURE Remove(VAR loop: Loop; VAR row: Row; place: INTEGER);
+VAR next, prev: INTEGER;
+BEGIN
+  next := loop.events[place].next; prev := loop.events[place].prev; DEC(row.count);
+  IF place = row.first THEN row.first := next ELSE loop.events[prev].next := next END;
+  IF place = row.last THEN row.last := prev ELSE loop.events[next].prev := prev END
+END Remove;
+
+(* The event is gone. Its ticket is forgotten, and its place can be used again. *)
+PROCEDURE Release(VAR loop: Loop; place: INTEGER);
+BEGIN loop.events[place].ticket := 0; Append(loop, loop.free, place)
+END Release;
+
+(** How many events wait in the loop, ready ones and timers together. *)
+PROCEDURE Pending*(VAR loop: Loop): INTEGER;
+RETURN loop.ready.count + loop.timed
+END Pending;
+
+(** Open a loop for up to `capacity` events at a time, 1 to MaxCapacity. Its time starts at 0. After Shutdown you can open it again as soon
+    as it is empty. Otherwise Invalid. *)
+PROCEDURE Open*(VAR loop: Loop; capacity: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (capacity <= 0) OR (capacity > MaxCapacity) OR
+     (loop.state = Running) OR (Pending(loop) # 0) THEN status := Invalid
+  ELSE
+    (* No place holds a ticket now, so none has to be touched, and the system gives memory only for those that are used. *)
+    loop.capacity := capacity; loop.free.count := 0; loop.fresh := 0; loop.preferTimer := FALSE;
+    loop.clock := 0; loop.state := Running; status := Ok
+  END
+RETURN status
+END Open;
+
+(* ---- Timers ---- *)
+
+PROCEDURE Before(VAR loop: Loop; a, b: INTEGER): BOOLEAN;
+RETURN (loop.events[a].deadline < loop.events[b].deadline)
+  OR ((loop.events[a].deadline = loop.events[b].deadline) & (loop.events[a].ticket < loop.events[b].ticket))
+END Before;
+
+PROCEDURE Put(VAR loop: Loop; i, place: INTEGER);
+BEGIN loop.heap[i] := place; loop.events[place].prev := i
+END Put;
+
+(* Put a place into the heap at i or above. *)
+PROCEDURE Raise(VAR loop: Loop; i, place: INTEGER);
+BEGIN
+  WHILE (i > 0) & Before(loop, place, loop.heap[(i-1) DIV 2]) DO
+    Put(loop, i, loop.heap[(i-1) DIV 2]); i := (i-1) DIV 2
+  END;
+  Put(loop, i, place)
+END Raise;
+
+(* Take the timer at i out of the heap. *)
+PROCEDURE RemoveTimer(VAR loop: Loop; i: INTEGER);
+VAR last, child: INTEGER;
+BEGIN
+  DEC(loop.timed);
+  IF i < loop.timed THEN
+    last := loop.heap[loop.timed];
+    IF (i > 0) & Before(loop, last, loop.heap[(i-1) DIV 2]) THEN Raise(loop, i, last)
+    ELSE
+      child := 2*i + 1;
+      WHILE child < loop.timed DO
+        IF (child+1 < loop.timed) & Before(loop, loop.heap[child+1], loop.heap[child]) THEN INC(child) END;
+        IF Before(loop, loop.heap[child], last) THEN Put(loop, i, loop.heap[child]); i := child; child := 2*i + 1
+        ELSE child := loop.timed
+        END
+      END;
+      Put(loop, i, last)
+    END
+  END
+END RemoveTimer;
+
+(* ---- Events ---- *)
+
+PROCEDURE Admit(VAR loop: Loop; token, deadline: INTEGER; VAR ticket: INTEGER): INTEGER;
+VAR place, status: INTEGER;
+BEGIN
+  IF loop.state = Fresh THEN status := Invalid
+  ELSIF loop.state # Running THEN status := Closed
+  ELSIF Pending(loop) = loop.capacity THEN status := Full
+  ELSIF lastTicket > Max - loop.capacity THEN status := Exhausted
+  ELSE
+    IF loop.fresh < loop.capacity THEN place := loop.fresh; INC(loop.fresh)
+    ELSE place := loop.free.first; Remove(loop, loop.free, place)
+    END;
+    INC(lastTicket); INC(lastTicket, (place - lastTicket) MOD loop.capacity);
+    loop.events[place].ticket := lastTicket; loop.events[place].token := token; loop.events[place].deadline := deadline;
+    IF deadline < 0 THEN Append(loop, loop.ready, place)
+    ELSE INC(loop.timed); Raise(loop, loop.timed - 1, place)
+    END;
+    ticket := lastTicket; status := Ok
+  END
+RETURN status
+END Admit;
+
+(** Add an event that is ready now, and get a ticket to cancel it. Events that are ready come back in the order in which they were added.
+    Ok, Full, Closed, Invalid or Exhausted. *)
+PROCEDURE PostTicket*(VAR loop: Loop; token: INTEGER; VAR ticket: INTEGER): INTEGER;
+RETURN Admit(loop, token, -1, ticket)
+END PostTicket;
+
+(** Add an event that is ready now. Take PostTicket if you may want to cancel it. *)
+PROCEDURE Post*(VAR loop: Loop; token: INTEGER): INTEGER;
+VAR ticket: INTEGER;
+RETURN PostTicket(loop, token, ticket)
+END Post;
+
+(*! `token` comes before `deadline`. Both are any numbers of 0 or more, so nothing notices if you exchange them: the event comes at a wrong time. *)
+(** Add an event that becomes ready at the time `deadline`, 0 or more, not after a delay. With equal deadlines the earlier Schedule comes
+    first. `ticket` is for Cancel. Ok, Full, Closed, Invalid or Exhausted. *)
+PROCEDURE Schedule*(VAR loop: Loop; token, deadline: INTEGER; VAR ticket: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF deadline < 0 THEN status := Invalid
+  ELSE status := Admit(loop, token, deadline, ticket) END
+RETURN status
+END Schedule;
+
+(** Remove an event that has not come back yet. Invalid if there is none with this ticket, for example because it already came. *)
+PROCEDURE Cancel*(VAR loop: Loop; ticket: INTEGER): INTEGER;
+VAR place, status: INTEGER;
+BEGIN
+  status := Invalid;
+  IF (ticket > 0) & (loop.state # Fresh) THEN
+    place := ticket MOD loop.capacity;
+    IF loop.events[place].ticket = ticket THEN
+      IF loop.events[place].deadline < 0 THEN Remove(loop, loop.ready, place) ELSE RemoveTimer(loop, loop.events[place].prev) END;
+      Release(loop, place); status := Ok
+    END
+  END
+RETURN status
+END Cancel;
+
+(** Move the time on without taking an event. Next does this by itself. Invalid if `now` is before the last time that the loop saw, Closed
+    after Shutdown when nothing is left. *)
+PROCEDURE Advance*(VAR loop: Loop; now: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (loop.state = Fresh) OR (now < loop.clock) THEN status := Invalid
+  ELSIF (loop.state = Draining) & (Pending(loop) = 0) THEN status := Closed
+  ELSE loop.clock := now; status := Ok END
+RETURN status
+END Advance;
+
+(** The time of the earliest timer, or -1 if there is none. Events that are ready do not count, so look at them first with Next. *)
+PROCEDURE NextDeadline*(VAR loop: Loop): INTEGER;
+VAR deadline: INTEGER;
+BEGIN
+  IF loop.timed = 0 THEN deadline := -1 ELSE deadline := loop.events[loop.heap[0]].deadline END
+RETURN deadline
+END NextDeadline;
+
+(** Take the next event that is ready at the time `now` and put it into `token`. If posted events and timers are both ready, they take
+    turns, so neither can hold up the other.
+    Ok, Empty if nothing is ready, Closed after Shutdown when nothing is left, or Invalid if `now` is before an earlier `now`. *)
+PROCEDURE Next*(VAR loop: Loop; now: INTEGER; VAR token: INTEGER): INTEGER;
+VAR place, status: INTEGER;
+BEGIN
+  status := Advance(loop, now);
+  IF status = Ok THEN
+    IF (loop.timed > 0) & (NextDeadline(loop) <= now) & (loop.preferTimer OR (loop.ready.count = 0)) THEN
+      place := loop.heap[0]; RemoveTimer(loop, 0); loop.preferTimer := FALSE;
+      token := loop.events[place].token; Release(loop, place)
+    ELSIF loop.ready.count > 0 THEN
+      place := loop.ready.first; Remove(loop, loop.ready, place); loop.preferTimer := TRUE;
+      token := loop.events[place].token; Release(loop, place)
+    ELSE status := Empty
+    END
+  END
+RETURN status
+END Next;
+
+(** Take up to `budget` events at once, 1 to LEN(tokens). `delivered` says how many were put into `tokens`.
+    Ok if there was at least one; otherwise Empty or Closed with `delivered` 0, or Invalid with `delivered` unchanged. *)
+PROCEDURE Turn*(VAR loop: Loop; now, budget: INTEGER;
+                VAR tokens: ARRAY OF INTEGER; VAR delivered: INTEGER): INTEGER;
+VAR status, n, token: INTEGER;
+BEGIN
+  IF (budget <= 0) OR (budget > LEN(tokens)) THEN status := Invalid
+  ELSE
+    n := 0; status := Ok;
+    WHILE (n < budget) & (status = Ok) DO
+      status := Next(loop, now, token);
+      IF status = Ok THEN tokens[n] := token; INC(n) END
+    END;
+    IF n > 0 THEN status := Ok END;
+    IF status # Invalid THEN delivered := n END
+  END
+RETURN status
+END Turn;
+
+(** Take no more events. Posted events still come from Next, and so do timers that were due at the last time that the loop saw. Later timers are
+    dropped, so call Advance first if some may have become due since. Call Next until it returns Closed. Closed if it was already shut down. *)
+PROCEDURE Shutdown*(VAR loop: Loop): INTEGER;
+VAR i, kept, place, status: INTEGER;
+BEGIN
+  IF loop.state = Fresh THEN status := Invalid
+  ELSIF loop.state = Draining THEN status := Closed
+  ELSE
+    loop.state := Draining;
+    (* The heap is built anew in the part that was read already, so nothing unread is overwritten. *)
+    kept := 0;
+    FOR i := 0 TO loop.timed-1 DO
+      place := loop.heap[i];
+      IF loop.events[place].deadline <= loop.clock THEN Raise(loop, kept, place); INC(kept)
+      ELSE Release(loop, place)
+      END
+    END;
+    loop.timed := kept;
+    status := Ok
+  END
+RETURN status
+END Shutdown;
+END Reactor.

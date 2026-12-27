@@ -1,0 +1,11 @@
+[package]
+name = "@oberon/reactor"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Queues ready tasks and timers for an event loop, in fixed memory and with the time given by the caller."
+keywords = ["oberon", "oberon-07z", "reactor", "event-loop", "scheduler", "timers"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]

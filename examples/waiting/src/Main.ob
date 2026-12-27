@@ -1,0 +1,33 @@
+MODULE Main;
+IMPORT Reactor, Host, Events := Host.Events, Console := IO.Console;
+
+CONST Late = 1; Millisecond = 1000000;
+
+VAR loop: Reactor.Loop; events: Events.Handle;
+
+(* Wait until the next timer is due, or until something happens at a socket in `events`. *)
+PROCEDURE Wait;
+VAR deadline, left, key, flags, status: INTEGER;
+BEGIN
+  deadline := Reactor.NextDeadline(loop); left := -1;   (* without a limit *)
+  IF deadline >= 0 THEN
+    left := (deadline - Host.Monotonic() + Millisecond - 1) DIV Millisecond;
+    IF left < 0 THEN left := 0 ELSIF left > 2147483647 THEN left := 2147483647 END
+  END;
+  status := Events.Wait(events, left, key, flags)   (* 0: `key` says which socket. 3: the time is over. *)
+END Wait;
+
+PROCEDURE main(): INTEGER;
+VAR token, ticket: INTEGER;
+BEGIN
+  ASSERT(Events.Create(events) = 0); ASSERT(Reactor.Open(loop, 16) = Reactor.Ok);
+  ASSERT(Reactor.Schedule(loop, Late, Host.Monotonic() + 500 * Millisecond, ticket) = Reactor.Ok);
+  WHILE Reactor.Pending(loop) > 0 DO
+    IF Reactor.Next(loop, Host.Monotonic(), token) = Reactor.Ok THEN ASSERT(Console.PrintLine("half a second later") = 0)
+    ELSE Wait
+    END
+  END;
+  ASSERT(Events.Close(events) = 0)
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,61 @@
+(* Prints the table of the README: nanoseconds for a pair of calls, the best and the worst of ten rounds. Start it with
+     oberon run --member benchmarks -O *)
+MODULE Main;
+IMPORT Reactor, Console := IO.Console, Text, Host;
+
+CONST Pairs = 200000; Rounds = 10; Posts = 0; Timers = 1; Cancels = 2; Spread = 100003;
+
+VAR loop: Reactor.Loop; tickets: ARRAY Reactor.MaxCapacity OF INTEGER; least, most: ARRAY 3 OF INTEGER;
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Print;
+
+PROCEDURE Note(what, nanoseconds: INTEGER);
+VAR each: INTEGER;
+BEGIN
+  each := (nanoseconds + Pairs DIV 2) DIV Pairs;
+  IF each < least[what] THEN least[what] := each END; IF each > most[what] THEN most[what] := each END
+END Note;
+
+PROCEDURE Range(what: INTEGER): STRING;
+RETURN Text.FromInt(least[what]) + " to " + Text.FromInt(most[what])
+END Range;
+
+(* Always `count` events are in the loop. *)
+PROCEDURE Measure(count: INTEGER);
+VAR i, round, token, begin, now: INTEGER;
+BEGIN
+  most[Posts] := 0; most[Timers] := 0; most[Cancels] := 0;
+  least[Posts] := 9223372036854775807; least[Timers] := 9223372036854775807; least[Cancels] := 9223372036854775807;
+  FOR round := 1 TO Rounds DO
+    now := 0; ASSERT(Reactor.Open(loop, count) = Reactor.Ok);
+    FOR i := 1 TO count DO ASSERT(Reactor.Post(loop, i) = Reactor.Ok) END;
+    begin := Host.Monotonic();
+    FOR i := 1 TO Pairs DO ASSERT(Reactor.Next(loop, now, token) = Reactor.Ok); ASSERT(Reactor.Post(loop, token) = Reactor.Ok) END;
+    Note(Posts, Host.Monotonic() - begin);
+    WHILE Reactor.Next(loop, now, token) = Reactor.Ok DO END;
+    FOR i := 0 TO count - 1 DO ASSERT(Reactor.Schedule(loop, i, 1 + i * 7919 MOD Spread, tickets[i]) = Reactor.Ok) END;
+    begin := Host.Monotonic();
+    FOR i := 1 TO Pairs DO
+      now := Reactor.NextDeadline(loop); ASSERT(Reactor.Next(loop, now, token) = Reactor.Ok);
+      ASSERT(Reactor.Schedule(loop, token, now + 1 + i * 7919 MOD Spread, tickets[token]) = Reactor.Ok)
+    END;
+    Note(Timers, Host.Monotonic() - begin); begin := Host.Monotonic();
+    FOR i := 1 TO Pairs DO
+      token := i * 31 MOD count; ASSERT(Reactor.Cancel(loop, tickets[token]) = Reactor.Ok);
+      ASSERT(Reactor.Schedule(loop, token, now + 1 + i * 7919 MOD Spread, tickets[token]) = Reactor.Ok)
+    END;
+    Note(Cancels, Host.Monotonic() - begin);
+    ASSERT(Reactor.Shutdown(loop) = Reactor.Ok); WHILE Reactor.Next(loop, now, token) = Reactor.Ok DO END
+  END;
+  Print("| " + Text.FromInt(count) + " | " + Range(Posts) + " | " + Range(Timers) + " | " + Range(Cancels) + " |")
+END Measure;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Print("| Events in the loop | `Next` and `Post` | `Next` and `Schedule` | `Cancel` and `Schedule` |"); Print("|---|---|---|---|");
+  Measure(1); Measure(128); Measure(4096); Measure(65536)
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,161 @@
+MODULE Main;
+IMPORT R := Reactor;
+
+(* Random calls, right and wrong ones, on two loops, and on a plain model of what the README says.
+   The model keeps every event it ever admitted and finds the next one by looking at all of them. *)
+CONST
+  Rounds = 2000; Calls = 300; Most = 2 * Calls + 1; MaxInt = 9223372036854775807;
+  Fresh = 0; Open = 1; Draining = 2;
+
+TYPE
+  Item = RECORD token, ticket, deadline: INTEGER; live: BOOLEAN END;   (* a ready event has deadline -1 *)
+  (* What a loop should hold. A ticket tells the order of admission. *)
+  Side = RECORD
+    item: ARRAY Most OF Item;
+    count, live, capacity, clock, state: INTEGER;
+    timerFirst: BOOLEAN
+  END;
+
+VAR
+  seed, newest, delivered, fromTimers, cancelled: INTEGER;
+  loop: ARRAY 2 OF R.Loop; side: ARRAY 2 OF Side;
+
+PROCEDURE Draw(bound: INTEGER): INTEGER;
+BEGIN
+  seed := (seed * 1103515245 + 12345) MOD 2147483648;
+  RETURN seed DIV 256 MOD bound
+END Draw;
+
+(* The ready event admitted first, or the timer due first. -1 if there is none. *)
+PROCEDURE First(k: INTEGER; timer: BOOLEAN; now: INTEGER): INTEGER;
+VAR i, best: INTEGER; before: BOOLEAN;
+BEGIN
+  best := -1;
+  FOR i := 0 TO side[k].count - 1 DO
+    IF side[k].item[i].live & ((side[k].item[i].deadline >= 0) = timer) & (side[k].item[i].deadline <= now) THEN
+      before := best < 0;
+      IF ~before THEN before := side[k].item[i].deadline < side[k].item[best].deadline END;
+      IF before THEN best := i END
+    END
+  END;
+  RETURN best
+END First;
+
+(* What Next should do. *)
+PROCEDURE Expect(k, now: INTEGER; VAR token: INTEGER): INTEGER;
+VAR status, ready, timer: INTEGER;
+BEGIN
+  IF (side[k].state = Fresh) OR (now < side[k].clock) THEN status := R.Invalid
+  ELSIF (side[k].state = Draining) & (side[k].live = 0) THEN status := R.Closed
+  ELSE
+    side[k].clock := now; status := R.Empty; ready := First(k, FALSE, now); timer := First(k, TRUE, now);
+    IF (timer >= 0) & (side[k].timerFirst OR (ready < 0)) THEN ready := timer; side[k].timerFirst := FALSE; INC(fromTimers)
+    ELSIF ready >= 0 THEN side[k].timerFirst := TRUE END;
+    IF ready >= 0 THEN
+      status := R.Ok; token := side[k].item[ready].token; side[k].item[ready].live := FALSE; DEC(side[k].live); INC(delivered)
+    END
+  END;
+  RETURN status
+END Expect;
+
+PROCEDURE Admission(k: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF side[k].state = Fresh THEN status := R.Invalid ELSIF side[k].state = Draining THEN status := R.Closed
+  ELSIF side[k].live = side[k].capacity THEN status := R.Full ELSE status := R.Ok END;
+  RETURN status
+END Admission;
+
+(* Every ticket is larger than all before it, in whichever loop. *)
+PROCEDURE Admit(k, token, ticket, deadline: INTEGER);
+VAR n: INTEGER;
+BEGIN
+  n := side[k].count; ASSERT(ticket > newest); newest := ticket;
+  side[k].item[n].token := token; side[k].item[n].ticket := ticket; side[k].item[n].deadline := deadline;
+  side[k].item[n].live := TRUE; INC(side[k].count); INC(side[k].live)
+END Admit;
+
+PROCEDURE Loops;
+VAR call, kind, k, i, n, token, want, got, ticket, now, due, wanted, budget: INTEGER; out, model: ARRAY 6 OF INTEGER;
+BEGIN
+  FOR call := 1 TO Calls DO
+    k := Draw(2); kind := Draw(100); token := Draw(2000) - 1000; ticket := -3; want := Admission(k);
+    now := side[k].clock + Draw(4); IF Draw(15) = 0 THEN now := side[k].clock - 1 END;
+    IF kind < 25 THEN
+      got := R.PostTicket(loop[k], token, ticket);
+      IF want = R.Ok THEN Admit(k, token, ticket, -1) ELSE ASSERT(ticket = -3) END
+    ELSIF kind < 50 THEN
+      due := side[k].clock + Draw(12) - 3; IF Draw(20) = 0 THEN due := MaxInt - Draw(2) END; IF Draw(15) = 0 THEN due := -1 END;
+      IF due < 0 THEN want := R.Invalid; due := -1 - Draw(3) END;
+      got := R.Schedule(loop[k], token, due, ticket);
+      IF want = R.Ok THEN Admit(k, token, ticket, due) ELSE ASSERT(ticket = -3) END
+    ELSIF kind < 60 THEN
+      (* A ticket of either loop, still waiting or not, or one that nobody has. *)
+      n := Draw(2); want := R.Invalid; ticket := Draw(3) - 1; i := side[n].count - 1 - Draw(side[k].capacity * 2 + 2);
+      IF i >= 0 THEN
+        ticket := side[n].item[i].ticket;
+        IF (n = k) & side[k].item[i].live THEN want := R.Ok; side[k].item[i].live := FALSE; DEC(side[k].live); INC(cancelled) END
+      END;
+      got := R.Cancel(loop[k], ticket)
+    ELSIF kind < 65 THEN
+      got := R.Advance(loop[k], now); want := R.Ok;
+      IF (side[k].state = Fresh) OR (now < side[k].clock) THEN want := R.Invalid
+      ELSIF (side[k].state = Draining) & (side[k].live = 0) THEN want := R.Closed
+      ELSE side[k].clock := now END
+    ELSIF kind < 85 THEN
+      token := -5000; wanted := -5000; got := R.Next(loop[k], now, token); want := Expect(k, now, wanted);
+      ASSERT(token = wanted)
+    ELSIF kind < 95 THEN
+      budget := Draw(8); FOR i := 0 TO 5 DO out[i] := -5000; model[i] := -5000 END; n := -9; wanted := -9;
+      got := R.Turn(loop[k], now, budget, out, n); want := R.Invalid;
+      IF (budget > 0) & (budget <= 6) THEN
+        i := 0;
+        REPEAT want := Expect(k, now, model[i]); IF want = R.Ok THEN INC(i) END UNTIL (want # R.Ok) OR (i = budget);
+        IF i > 0 THEN want := R.Ok END;
+        IF want # R.Invalid THEN wanted := i END
+      END;
+      ASSERT(n = wanted); FOR i := 0 TO 5 DO ASSERT(out[i] = model[i]) END
+    ELSIF kind < 97 THEN
+      got := R.Shutdown(loop[k]); want := R.Ok;
+      IF side[k].state = Fresh THEN want := R.Invalid ELSIF side[k].state = Draining THEN want := R.Closed
+      ELSE
+        side[k].state := Draining;
+        FOR i := 0 TO side[k].count - 1 DO
+          IF side[k].item[i].live & (side[k].item[i].deadline > side[k].clock) THEN side[k].item[i].live := FALSE; DEC(side[k].live) END
+        END
+      END
+    ELSE
+      n := Draw(24); IF Draw(10) = 0 THEN n := R.MaxCapacity - 1 + Draw(3) END;
+      got := R.Open(loop[k], n); want := R.Invalid;
+      IF (n > 0) & (n <= R.MaxCapacity) & (side[k].state # Open) & (side[k].live = 0) THEN
+        want := R.Ok; side[k].state := Open; side[k].capacity := n; side[k].clock := 0; side[k].timerFirst := FALSE
+      END
+    END;
+    ASSERT(want = got);
+    FOR k := 0 TO 1 DO
+      ASSERT(R.Pending(loop[k]) = side[k].live);
+      i := First(k, TRUE, MaxInt); due := -1; IF i >= 0 THEN due := side[k].item[i].deadline END;
+      ASSERT(R.NextDeadline(loop[k]) = due)
+    END
+  END;
+  (* The next round goes on with these loops, but forgets the events that are gone. *)
+  FOR k := 0 TO 1 DO
+    n := 0;
+    FOR i := 0 TO side[k].count - 1 DO
+      IF side[k].item[i].live THEN side[k].item[n] := side[k].item[i]; INC(n) END
+    END;
+    side[k].count := n
+  END
+END Loops;
+
+PROCEDURE main(): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  seed := 20261227; newest := 0; delivered := 0; fromTimers := 0; cancelled := 0;
+  FOR i := 0 TO 1 DO side[i].state := Fresh; side[i].count := 0; side[i].live := 0; side[i].capacity := 0; side[i].clock := 0 END;
+  FOR i := 1 TO Rounds DO Loops END;
+  (* The comparison says something only if much of it went through. *)
+  ASSERT((delivered > 20 * Rounds) & (fromTimers > 5 * Rounds) & (cancelled > Rounds));
+  RETURN 0
+END main;
+END Main.

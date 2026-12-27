@@ -1,0 +1,26 @@
+MODULE Main;
+IMPORT R := Reactor;
+
+(* This is built with a library whose largest ticket is 8, instead of 2 to the 63 minus 1: `Max = 8` in src/Reactor.ob. A loop with 4 places leaves up to 3 tickets out, so that
+   the remainder fits the place, and says Exhausted while there may be some left.
+   Then admission changes nothing, in every loop, and what waits still arrives. *)
+VAR loop, other: R.Loop;   (* too large for a procedure with --heap none *)
+
+PROCEDURE main(): INTEGER;
+VAR ticket, token, last: INTEGER;
+BEGIN
+  ASSERT(R.Open(loop, 4) = R.Ok); ASSERT(R.Open(other, 2) = R.Ok);
+  ASSERT(R.PostTicket(loop, 10, last) = R.Ok); ASSERT(last = 4);
+  ASSERT(R.PostTicket(loop, 30, last) = R.Ok); ASSERT(last = 5); ticket := -7;
+  ASSERT(R.Post(loop, 40) = R.Exhausted); ASSERT((R.PostTicket(loop, 40, ticket) = R.Exhausted) & (ticket = -7));
+  ASSERT((R.Schedule(loop, 40, 1, ticket) = R.Exhausted) & (ticket = -7)); ASSERT(R.Pending(loop) = 2);
+  ASSERT(R.Schedule(other, 20, 5, ticket) = R.Ok); ASSERT(ticket = 6);   (* a smaller loop can use more of them *)
+  ASSERT(R.Post(other, 21) = R.Ok); ASSERT(R.Pending(other) = 2);
+  ASSERT((R.Next(other, 0, token) = R.Ok) & (token = 21)); ASSERT(R.Post(other, 40) = R.Exhausted);
+  (* Cancelling and opening again give no ticket back. *)
+  ASSERT(R.Cancel(loop, last) = R.Ok); ASSERT(R.Post(loop, 40) = R.Exhausted);
+  ASSERT((R.Next(loop, 0, token) = R.Ok) & (token = 10)); ASSERT((R.Next(other, 5, token) = R.Ok) & (token = 20));
+  ASSERT(R.Shutdown(loop) = R.Ok); ASSERT(R.Open(loop, 3) = R.Ok); ASSERT(R.Post(loop, 40) = R.Exhausted)
+RETURN 0
+END main;
+END Main.

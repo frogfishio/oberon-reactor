@@ -1,12 +1,17 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Reactor.Channels;
 IMPORT R := Reactor;
 
-TYPE Channel* = RECORD
+TYPE
+  (** Caller-owned bounded integer FIFO. *)
+  Channel* = RECORD
   data: ARRAY R.MaxCapacity OF INTEGER;
   capacity, count, head: INTEGER;
   sealed: BOOLEAN
 END;
 
+(** Open an empty channel with capacity from 1 through R.MaxCapacity; reopen only after sealing and draining. *)
 PROCEDURE Open*(VAR ch: Channel; capacity: INTEGER): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -18,10 +23,12 @@ BEGIN
 RETURN status
 END Open;
 
+(** Return the number of queued values. *)
 PROCEDURE Pending*(VAR ch: Channel): INTEGER;
 RETURN ch.count
 END Pending;
 
+(** Copy a value into the FIFO, returning Full when the channel is full. *)
 PROCEDURE Send*(VAR ch: Channel; value: INTEGER): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -35,7 +42,7 @@ BEGIN
 RETURN status
 END Send;
 
-(* Commit the value only if its wakeup can also be queued. *)
+(** Queue a wakeup and commit the value only if both admissions succeed. *)
 PROCEDURE SendAndPost*(VAR ch: Channel; value: INTEGER; VAR loop: R.Loop; wake: INTEGER): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -49,6 +56,7 @@ BEGIN
 RETURN status
 END SendAndPost;
 
+(** Remove the oldest value; preserve the output on Empty, Closed, or Invalid. *)
 PROCEDURE Receive*(VAR ch: Channel; VAR value: INTEGER): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -61,6 +69,7 @@ BEGIN
 RETURN status
 END Receive;
 
+(** Stop new sends and allow the FIFO to drain. *)
 PROCEDURE Seal*(VAR ch: Channel): INTEGER;
 VAR status: INTEGER;
 BEGIN

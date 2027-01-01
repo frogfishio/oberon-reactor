@@ -1,12 +1,17 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Reactor;
 CONST
+  (* Fixed profile; LIMITS.md#fixed-capacity *)
   MaxCapacity* = 128;
   Ok* = 0; Empty* = 1; Full* = 2; Invalid* = 3; Closed* = 4; Exhausted* = 5;
   Fresh = 0; Running = 1; Draining = 2;
+  (* LIMITS.md#integer-identity *)
   Max = 9223372036854775807;
 
 TYPE
   Event = RECORD token, ticket, deadline: INTEGER END;
+  (** Caller-owned loop state; keep one active owner. *)
   Loop* = RECORD
     ready, timers: ARRAY MaxCapacity OF Event;
     head, count, timed, capacity, clock, state: INTEGER;
@@ -17,10 +22,12 @@ TYPE
    Never reset on shutdown, wrap or issue a previously used ticket. *)
 VAR lastTicket: INTEGER;
 
+(** Count queued ready events and timers. *)
 PROCEDURE Pending*(VAR loop: Loop): INTEGER;
 RETURN loop.count + loop.timed
 END Pending;
 
+(** Open an empty loop with a shared admission capacity from 1 through MaxCapacity. Reopening requires shutdown and draining. *)
 PROCEDURE Open*(VAR loop: Loop; capacity: INTEGER): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -37,36 +44,44 @@ PROCEDURE Before(a, b: Event): BOOLEAN;
 RETURN (a.deadline < b.deadline) OR ((a.deadline = b.deadline) & (a.ticket < b.ticket))
 END Before;
 
-PROCEDURE Raise(VAR loop: Loop; i: INTEGER; event: Event);
-VAR parent: INTEGER;
+(* Repair a single hole. Keep the live extent and candidate events local.
+   The caller owns the heap and no callback can change it during repair. *)
+PROCEDURE Repair(VAR timers: ARRAY OF Event; size, i: INTEGER; replacement: Event);
+VAR parent,child: INTEGER; event,best,right: Event; rising: BOOLEAN;
 BEGIN
-  WHILE (i > 0) & Before(event, loop.timers[(i-1) DIV 2]) DO
-    parent := (i-1) DIV 2;
-    loop.timers[i] := loop.timers[parent]; i := parent
+  event := replacement;
+  IF i > 0 THEN
+    parent := (i-1) DIV 2; best := timers[parent]; rising := Before(event,best)
   END;
-  loop.timers[i] := event
-END Raise;
+  IF rising THEN
+    REPEAT
+      timers[i] := best; i := parent;
+      IF i > 0 THEN
+        parent := (i-1) DIV 2; best := timers[parent]; rising := Before(event,best)
+      ELSE rising := FALSE END
+    UNTIL ~rising
+  ELSE
+    child := 2*i + 1;
+    WHILE child < size DO
+      best := timers[child];
+      IF child+1 < size THEN
+        right := timers[child+1];
+        IF Before(right,best) THEN INC(child); best := right END
+      END;
+      IF Before(best,event) THEN
+        timers[i] := best; i := child; child := 2*i + 1
+      ELSE child := size END
+    END
+  END;
+  timers[i] := event
+END Repair;
 
 PROCEDURE RemoveTimer(VAR loop: Loop; i: INTEGER);
-VAR last: Event; child: INTEGER;
+VAR size: INTEGER; last: Event;
 BEGIN
-  DEC(loop.timed);
-  IF i < loop.timed THEN
-    last := loop.timers[loop.timed];
-    IF (i > 0) & Before(last, loop.timers[(i-1) DIV 2]) THEN
-      Raise(loop, i, last)
-    ELSE
-      child := 2*i + 1;
-      WHILE child < loop.timed DO
-        IF (child+1 < loop.timed) & Before(loop.timers[child+1], loop.timers[child]) THEN
-          INC(child)
-        END;
-        IF Before(loop.timers[child], last) THEN
-          loop.timers[i] := loop.timers[child]; i := child; child := 2*i + 1
-        ELSE child := loop.timed END
-      END;
-      loop.timers[i] := last
-    END
+  size := loop.timed-1; loop.timed := size;
+  IF i < size THEN
+    last := loop.timers[size]; Repair(loop.timers,size,i,last)
   END
 END RemoveTimer;
 
@@ -83,22 +98,25 @@ BEGIN
       loop.ready[(loop.head + loop.count) MOD loop.capacity] := event;
       INC(loop.count)
     ELSE
-      Raise(loop, loop.timed, event); INC(loop.timed)
+      Repair(loop.timers,loop.timed,loop.timed,event); INC(loop.timed)
     END;
     ticket := event.ticket; status := Ok
   END
 RETURN status
 END Admit;
 
+(** Queue a ready token and return its cancellation ticket on success. *)
 PROCEDURE PostTicket*(VAR loop: Loop; token: INTEGER; VAR ticket: INTEGER): INTEGER;
 RETURN Admit(loop, token, -1, ticket)
 END PostTicket;
 
+(** Queue a ready token; Full leaves it with the caller. *)
 PROCEDURE Post*(VAR loop: Loop; token: INTEGER): INTEGER;
 VAR ticket: INTEGER;
 RETURN PostTicket(loop, token, ticket)
 END Post;
 
+(** Schedule a token at a nonnegative absolute deadline and return its cancellation ticket on success. *)
 PROCEDURE Schedule*(VAR loop: Loop; token, deadline: INTEGER; VAR ticket: INTEGER): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -107,6 +125,30 @@ BEGIN
 RETURN status
 END Schedule;
 
+(** Return the earliest timer ticket, or zero when there is no timer. Equal deadlines retain issuance order. *)
+PROCEDURE NextTimerTicket*(VAR loop: Loop): INTEGER;
+VAR ticket: INTEGER;
+BEGIN IF loop.timed > 0 THEN ticket := loop.timers[0].ticket END
+RETURN ticket END NextTimerTicket;
+
+(** Move a pending timer to a nonnegative deadline without changing its ticket or requiring spare capacity. *)
+PROCEDURE Reschedule*(VAR loop: Loop; ticket,deadline: INTEGER): INTEGER;
+VAR i,status: INTEGER; event: Event;
+BEGIN
+  status := Invalid;
+  IF (loop.state = Running) & (deadline >= 0) THEN
+    WHILE (i < loop.timed) & (loop.timers[i].ticket # ticket) DO INC(i) END;
+    IF i < loop.timed THEN
+      event := loop.timers[i];
+      IF event.deadline # deadline THEN
+        event.deadline := deadline; Repair(loop.timers,loop.timed,i,event)
+      END;
+      status := Ok
+    END
+  END
+RETURN status END Reschedule;
+
+(** Withdraw an undelivered ready event or timer by ticket; return Invalid for an unknown ticket. *)
 PROCEDURE Cancel*(VAR loop: Loop; ticket: INTEGER): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
@@ -132,6 +174,7 @@ BEGIN
 RETURN status
 END Cancel;
 
+(** Advance the clock without delivery; reject regressions. *)
 PROCEDURE Advance*(VAR loop: Loop; now: INTEGER): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -141,6 +184,7 @@ BEGIN
 RETURN status
 END Advance;
 
+(** Return the earliest timer deadline, or -1 when no timer is scheduled. *)
 PROCEDURE NextDeadline*(VAR loop: Loop): INTEGER;
 VAR deadline: INTEGER;
 BEGIN
@@ -148,6 +192,7 @@ BEGIN
 RETURN deadline
 END NextDeadline;
 
+(** Advance to now and deliver one token, alternating ready events and due timers when both are available. *)
 PROCEDURE Next*(VAR loop: Loop; now: INTEGER; VAR token: INTEGER): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -165,6 +210,7 @@ BEGIN
 RETURN status
 END Next;
 
+(** Deliver up to budget tokens at now into the supplied array. Empty and Closed set delivered to zero; Invalid preserves outputs. *)
 PROCEDURE Turn*(VAR loop: Loop; now, budget: INTEGER;
                 VAR tokens: ARRAY OF INTEGER; VAR delivered: INTEGER): INTEGER;
 VAR status, n, token: INTEGER;
@@ -182,6 +228,7 @@ BEGIN
 RETURN status
 END Turn;
 
+(** Stop admission, discard future timers, and allow ready events and due timers to drain. *)
 PROCEDURE Shutdown*(VAR loop: Loop): INTEGER;
 VAR i, kept, status: INTEGER; event: Event;
 BEGIN
@@ -194,7 +241,7 @@ BEGIN
     FOR i := 0 TO loop.timed-1 DO
       event := loop.timers[i];
       IF event.deadline <= loop.clock THEN
-        Raise(loop, kept, event); INC(kept)
+        Repair(loop.timers,kept,kept,event); INC(kept)
       END
     END;
     loop.timed := kept;

@@ -1,0 +1,208 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "FAIR",
+      "statement": "Ready events and due timers alternate within bounded turns.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "fair"
+      ]
+    },
+    {
+      "id": "TIMER",
+      "statement": "Timers deliver in deadline order at or after their deadline.",
+      "clients": [
+        "self",
+        "demo"
+      ],
+      "faults": [
+        "timer"
+      ]
+    },
+    {
+      "id": "CAPACITY",
+      "statement": "Posts and timers share bounded admission.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "capacity"
+      ]
+    },
+    {
+      "id": "CHANNEL",
+      "statement": "Channel sends and wakeups commit together.",
+      "clients": [
+        "self",
+        "demo"
+      ],
+      "faults": [
+        "channel"
+      ]
+    },
+    {
+      "id": "CANCEL",
+      "statement": "Tickets cancel undelivered work.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "cancel"
+      ]
+    },
+    {
+      "id": "CLOCK",
+      "statement": "Time cannot move backwards.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "clock"
+      ]
+    },
+    {
+      "id": "SHUTDOWN",
+      "statement": "Shutdown drains ready and due work.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "shutdown"
+      ]
+    },
+    {
+      "id": "ORDER",
+      "statement": "Equal deadlines retain ticket order through cancellation, slot reuse and moves at capacity.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "ties",
+        "move"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized",
+        "debug-heap-free",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "demo",
+      "package": "tests",
+      "main": "tests/demo.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "debug-heap-free",
+        "heap-free"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "fair",
+      "file": "src/Reactor.ob",
+      "client": "self",
+      "old": "loop.preferTimer := TRUE",
+      "new": "loop.preferTimer := FALSE",
+      "caught": {
+        "at": "out[1] = 200"
+      }
+    },
+    {
+      "id": "timer",
+      "file": "src/Reactor.ob",
+      "client": "self",
+      "old": "a.deadline < b.deadline",
+      "new": "a.deadline > b.deadline",
+      "caught": {
+        "at": "R.NextDeadline(loop) = j"
+      }
+    },
+    {
+      "id": "capacity",
+      "file": "src/Reactor.ob",
+      "client": "self",
+      "old": "Pending(loop) = loop.capacity",
+      "new": "Pending(loop) > loop.capacity",
+      "caught": {
+        "at": "R.PostTicket(loop, 4, ticket) = R.Full"
+      }
+    },
+    {
+      "id": "channel",
+      "file": "src/Reactor/Channels.ob",
+      "client": "self",
+      "old": "IF status = R.Ok THEN status := Send(ch, value) END",
+      "new": "status := Send(ch, value)",
+      "caught": {
+        "at": "C.SendAndPost(ch, 33, loop, 44) = R.Full"
+      }
+    },
+    {
+      "id": "cancel",
+      "file": "src/Reactor.ob",
+      "client": "self",
+      "old": "RemoveTimer(loop, i); status := Ok",
+      "new": "RemoveTimer(loop, i); status := Invalid",
+      "caught": {
+        "at": "R.Cancel(q,old) = R.Ok"
+      }
+    },
+    {
+      "id": "clock",
+      "file": "src/Reactor.ob",
+      "client": "self",
+      "old": "now < loop.clock",
+      "new": "now < 0",
+      "caught": {
+        "at": "R.Next(loop, 9999, token) = R.Invalid"
+      }
+    },
+    {
+      "id": "shutdown",
+      "file": "src/Reactor.ob",
+      "client": "self",
+      "old": "event.deadline <= loop.clock",
+      "new": "event.deadline > loop.clock",
+      "caught": {
+        "at": "R.NextDeadline(loop) = j"
+      }
+    },
+    {
+      "id": "ties",
+      "file": "src/Reactor.ob",
+      "client": "self",
+      "old": "IF Before(right,best) THEN",
+      "new": "IF right.deadline < best.deadline THEN",
+      "caught": {
+        "at": "(* tie-order *)"
+      }
+    },
+    {
+      "id": "move",
+      "file": "src/Reactor.ob",
+      "client": "self",
+      "old": "IF event.deadline # deadline THEN",
+      "new": "IF event.deadline < deadline THEN",
+      "caught": {
+        "at": "R.NextDeadline(q) = due[best]"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  }
+}

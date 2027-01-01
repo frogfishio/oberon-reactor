@@ -18,6 +18,8 @@ explicit Turn count rule below. Payload tokens may be any INTEGER.
 | Post(token) | Copy a token to the ready FIFO. Full leaves ownership with the caller. |
 | PostTicket(token, VAR ticket) | As Post with a positive cancellation ticket. |
 | Schedule(token, deadline, VAR ticket) | Schedule once at an absolute nonnegative time. Ties use admission order. |
+| Reschedule(ticket, deadline) | Move a pending timer on a running loop, preserving its ticket and tie order even at capacity. Invalid leaves the schedule unchanged. |
+| NextTimerTicket() | Read the earliest timer's ticket, or zero when empty. Pair with NextDeadline to merge independent loops. |
 | Cancel(ticket) | Withdraw one undelivered post or timer. Stale or foreign tickets return Invalid. |
 | Advance(now) | Advance simulated time without delivering. A regression returns Invalid. |
 | Next(now, VAR token) | Advance time. Deliver one event on Ok. Alternate ready posts and due timers when both are present. Empty means idle and Closed means fully drained. |
@@ -27,8 +29,11 @@ explicit Turn count rule below. Payload tokens may be any INTEGER.
 | Shutdown() | Refuse new work, discard timers beyond the last observed time and allow queued posts and due timers to drain. |
 
 A fixed ring gives constant-time ready admission and delivery. A binary
-min-heap gives logarithmic timer insertion and delivery. Ticket lookup
-and ready cancellation are linear in the configured bound. Shutdown
+min-heap gives logarithmic timer insertion and delivery. Each timer
+delivery repairs one path, reading each child once per level. Even when
+every deadline is equal, the next timer remains cancellable between
+turns. Rescheduling repairs the existing slot in place and preserves its
+original ticket. Ticket lookup and ready cancellation are linear in the configured bound. Shutdown
 rebuilds the surviving heap. Capacity limits admission; each Loop contains
 fixed space for both 128-entry arrays irrespective of the configured limit.
 
@@ -52,10 +57,54 @@ wake) admits a value only if its ready notification can also be queued.
 A notification is a hint; the value remains in the channel until received.
 Channels copy by value and use Reactor statuses.
 
-## Verification
+## Getting started
 
-Run `python3 tests/check.py` with Python 3.9+
-and Gritpack. The independent client runs with heap none at both optimization
-levels. Cases cover 10,000 alternating pairs, bounded turns, a full heap,
-timer ordering and cancellation, stale tickets, signed clock boundaries,
-draining and backpressure across channel and event capacity.
+Install [Oberon](https://oberonlang.org) with Gritpack and add the package:
+
+```sh
+curl -fsSL https://get.gritpack.org/install/gritpack | sh
+export PATH="$HOME/.frogfish/gritpack/bin:$PATH"
+gritpack install oberon
+oberon new demo
+cd demo
+gritpack add @oberon/reactor '=0.1.0'
+gritpack add @oberon/stdlib '=1.0.0'
+```
+
+## Example
+
+This client posts a channel wakeup and delivers a timer using a caller-supplied clock. The same source is in `examples/src/Main.ob`.
+
+```oberon
+MODULE Main;
+IMPORT IO, Console := IO.Console, R := Reactor, C := Reactor.Channels;
+VAR loop: R.Loop; ch: C.Channel; ticket, token, value: INTEGER;
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(R.Open(loop, 4) = R.Ok);
+  ASSERT(C.Open(ch, 2) = R.Ok);
+  ASSERT(C.SendAndPost(ch, 42, loop, 1) = R.Ok);
+  ASSERT(R.Schedule(loop, 2, 100, ticket) = R.Ok);
+  ASSERT(R.Next(loop, 0, token) = R.Ok); ASSERT(token = 1);
+  ASSERT(C.Receive(ch, value) = R.Ok); ASSERT(value = 42);
+  ASSERT(R.Next(loop, 100, token) = R.Ok); ASSERT(token = 2);
+  ASSERT(C.Seal(ch) = R.Ok); ASSERT(R.Shutdown(loop) = R.Ok);
+  ASSERT(Console.PrintLine("channel 42, timer 2") = IO.Ok)
+RETURN 0 END main;
+END Main.
+```
+
+## Running the tests
+
+```sh
+git clone https://github.com/frogfishio/oberon-reactor
+cd oberon-reactor
+gritpack sync
+oberon run --member tests
+```
+
+The example prints `channel 42, timer 2`. It uses the standard library console and the optimized profile. The library and the separate behavior fixture support heap-free builds.
+
+## License
+
+MIT, copyright Alexander R. Croft, published by Frogfish LLC; see [LICENSE](LICENSE).

@@ -1,0 +1,18 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT IO, Console := IO.Console, R := Reactor, C := Reactor.Channels;
+VAR loop: R.Loop; ch: C.Channel; ticket, token, value: INTEGER;
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(R.Open(loop, 4) = R.Ok);
+  ASSERT(C.Open(ch, 2) = R.Ok);
+  ASSERT(C.SendAndPost(ch, 42, loop, 1) = R.Ok);
+  ASSERT(R.Schedule(loop, 2, 100, ticket) = R.Ok);
+  ASSERT(R.Next(loop, 0, token) = R.Ok); ASSERT(token = 1);
+  ASSERT(C.Receive(ch, value) = R.Ok); ASSERT(value = 42);
+  ASSERT(R.Next(loop, 100, token) = R.Ok); ASSERT(token = 2);
+  ASSERT(C.Seal(ch) = R.Ok); ASSERT(R.Shutdown(loop) = R.Ok);
+  ASSERT(Console.PrintLine("channel 42, timer 2") = IO.Ok)
+RETURN 0 END main;
+END Main.

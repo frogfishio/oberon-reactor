@@ -1,3 +1,5 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 IMPORT R := Reactor, C := Reactor.Channels;
 
@@ -87,7 +89,114 @@ BEGIN
   ASSERT(C.Receive(ch, token) = R.Closed); ASSERT(token = 55)
 END Channels;
 
+PROCEDURE Reuse;
+VAR loop: R.Loop; ch: C.Channel; old, t, token: INTEGER;
+BEGIN
+  ASSERT(R.Open(loop, 3) = R.Ok); ASSERT(C.Open(ch, 2) = R.Ok);
+  ASSERT(R.PostTicket(loop, 1, old) = R.Ok);
+  ASSERT(R.Post(loop, 2) = R.Ok); ASSERT(R.Post(loop, 3) = R.Ok);
+  ASSERT(R.Cancel(loop, old) = R.Ok);
+  ASSERT(R.Post(loop, 4) = R.Ok);
+  ASSERT(R.Next(loop, 0, token) = R.Ok); ASSERT(token = 2);
+  ASSERT(R.Next(loop, 0, token) = R.Ok); ASSERT(token = 3);
+  ASSERT(R.Next(loop, 0, token) = R.Ok); ASSERT(token = 4);
+  ASSERT(R.Schedule(loop, 5, 1, t) = R.Ok);
+  ASSERT(R.Shutdown(loop) = R.Ok); ASSERT(R.Cancel(loop, t) = R.Invalid);
+  ASSERT(R.Open(loop, 1) = R.Ok); ASSERT(R.PostTicket(loop, 6, t) = R.Ok);
+  ASSERT(R.Cancel(loop, old) = R.Invalid);
+  ASSERT(R.Next(loop, 0, token) = R.Ok); ASSERT(token = 6);
+  ASSERT(C.Send(ch, 10) = R.Ok); ASSERT(C.Send(ch, 11) = R.Ok);
+  ASSERT(C.Receive(ch, token) = R.Ok); ASSERT(token = 10);
+  ASSERT(C.Send(ch, 12) = R.Ok); ASSERT(C.Seal(ch) = R.Ok);
+  ASSERT(C.Open(ch, 1) = R.Invalid);
+  ASSERT(C.Receive(ch, token) = R.Ok); ASSERT(token = 11);
+  ASSERT(C.Receive(ch, token) = R.Ok); ASSERT(token = 12);
+  ASSERT(C.Open(ch, 1) = R.Ok); ASSERT(C.Send(ch, 13) = R.Ok);
+  ASSERT(C.Receive(ch, token) = R.Ok); ASSERT(token = 13)
+END Reuse;
+
+PROCEDURE Move;
+VAR q: R.Loop; a,b,n: INTEGER;
+BEGIN
+  ASSERT(R.Open(q,2) = R.Ok);
+  ASSERT(R.NextTimerTicket(q) = 0);
+  ASSERT(R.Schedule(q,1,9,a) = R.Ok); ASSERT(R.Schedule(q,2,6,b) = R.Ok);
+  ASSERT(R.Reschedule(q,a,-1) = R.Invalid); ASSERT(R.NextTimerTicket(q) = b);
+  ASSERT(R.Reschedule(q,a,3) = R.Ok); ASSERT(R.NextDeadline(q) = 3);
+  ASSERT(R.Reschedule(q,a,6) = R.Ok); ASSERT(R.NextTimerTicket(q) = a);
+  ASSERT(R.Next(q,5,n) = R.Empty); ASSERT(R.Next(q,6,n) = R.Ok); ASSERT(n = 1);
+  ASSERT(R.Reschedule(q,a,7) = R.Invalid); ASSERT(R.Cancel(q,b) = R.Ok);
+  ASSERT(R.Reschedule(q,b,7) = R.Invalid); ASSERT(R.Pending(q) = 0)
+END Move;
+
+(* Equal deadlines, arbitrary removal, slot reuse, and cancellation
+   between single-event turns. Token order is independent of heap layout. *)
+PROCEDURE Storm;
+VAR q: R.Loop; tickets: ARRAY R.MaxCapacity OF INTEGER;
+    size,i,j,n,token,old: INTEGER; out: ARRAY 1 OF INTEGER;
+BEGIN
+  FOR size := 1 TO R.MaxCapacity DO
+    ASSERT(R.Open(q,size) = R.Ok);
+    FOR i := 0 TO size-1 DO
+      ASSERT(R.Schedule(q,i,7,tickets[i]) = R.Ok)
+    END;
+    FOR i := 0 TO size-1 BY 4 DO
+      old := tickets[i]; ASSERT(R.Cancel(q,old) = R.Ok);
+      ASSERT(R.Schedule(q,i,7,tickets[i]) = R.Ok);
+      ASSERT(R.Cancel(q,old) = R.Invalid)
+    END;
+    ASSERT(R.Next(q,6,token) = R.Empty);
+    FOR j := 0 TO 1 DO
+      FOR i := 0 TO size-1 DO
+        IF ((i MOD 4 = 0) & (j = 1)) OR ((i MOD 4 # 0) & (j = 0)) THEN
+          ASSERT(R.NextTimerTicket(q) = tickets[i]); (* tie-order *)
+          IF i MOD 7 = 3 THEN
+            ASSERT(R.Cancel(q,tickets[i]) = R.Ok)
+          ELSE
+            ASSERT(R.Turn(q,7,1,out,n) = R.Ok);
+            ASSERT((n = 1) & (out[0] = i))
+          END;
+          ASSERT(R.Cancel(q,tickets[i]) = R.Invalid)
+        END
+      END
+    END;
+    ASSERT((R.Pending(q) = 0) & (R.NextTimerTicket(q) = 0));
+    ASSERT(R.Shutdown(q) = R.Ok)
+  END
+END Storm;
+
+(* Move every timer at capacity. Compare the next choice with a linear
+   scan in original admission order after each change and each removal. *)
+PROCEDURE Model;
+VAR q: R.Loop; tickets,due: ARRAY R.MaxCapacity OF INTEGER;
+    i,j,k,best,token: INTEGER;
+BEGIN
+  ASSERT(R.Open(q,R.MaxCapacity) = R.Ok);
+  FOR i := 0 TO R.MaxCapacity-1 DO
+    due[i] := 11; ASSERT(R.Schedule(q,i,11,tickets[i]) = R.Ok)
+  END;
+  FOR k := 0 TO 5*R.MaxCapacity-1 DO
+    IF k < 4*R.MaxCapacity THEN
+      i := (k*79) MOD R.MaxCapacity;
+      due[i] := (k*37) MOD 23;
+      ASSERT(R.Reschedule(q,tickets[i],due[i]) = R.Ok);
+      ASSERT(R.Reschedule(q,tickets[i],due[i]) = R.Ok)
+    END;
+    best := -1;
+    FOR j := 0 TO R.MaxCapacity-1 DO
+      IF (due[j] >= 0) & ((best < 0) OR (due[j] < due[best])) THEN best := j END
+    END;
+    ASSERT(R.NextTimerTicket(q) = tickets[best]); (* moved-root *)
+    ASSERT(R.NextDeadline(q) = due[best]);
+    IF k >= 4*R.MaxCapacity THEN
+      ASSERT(R.Next(q,23,token) = R.Ok); ASSERT(token = best);
+      ASSERT(R.Reschedule(q,tickets[best],0) = R.Invalid); due[best] := -1
+    END
+  END;
+  ASSERT(R.Pending(q) = 0)
+END Model;
+
 PROCEDURE main(): INTEGER;
-BEGIN Fair; Timers; Channels
+BEGIN Fair; Storm; Timers; Channels; Reuse; Model; Move
 RETURN 0 END main;
 END Main.

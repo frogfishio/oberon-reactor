@@ -40,3 +40,5 @@ Stats contains ready, scheduled, peakPending, rejected and maxLateness. Saturate
 - [ ] Drive four sessions with a simulated monotonic clock. Keep one deadline ticket per call and one renewal per session. On simultaneous readiness, expiry and cancellation deliver one result, release losing tickets and prove no stale wake after slot reuse. Bound each turn even if one producer stays readable.
 
 See the [dependency gates](../oberon-ecosystem/specifications/RESIDIUUM.md).
+
+Pattern disposition: Reuses preflight and commit for atomic channel send and wake admission; the bounded ring and timer scheduling are library-specific.
